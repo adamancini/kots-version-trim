@@ -4,12 +4,14 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 # kots-version-trim.sh
 #
-# Trims KOTS version history from rqlite. Supports two retention modes:
+# Trims KOTS version history from rqlite and (optionally) corresponding
+# MinIO archives. Supports two retention modes:
 #   --keep-last N        Keep the last N versions per app, delete older ones
 #   --below-sequence N   Delete all versions with sequence < N
 #
-# Requires: curl, jq
+# Requires: curl, jq, mc (unless --skip-minio)
 # Environment: RQLITE_PASSWORD (required), RQLITE_HOST, RQLITE_PORT, RQLITE_USER
+#              S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET_NAME
 # ---------------------------------------------------------------------------
 
 # Defaults
@@ -17,10 +19,16 @@ NAMESPACE="default"
 KEEP_LAST=""
 BELOW_SEQUENCE=""
 DRY_RUN=false
+SKIP_MINIO=false
 
 RQLITE_HOST="${RQLITE_HOST:-kotsadm-rqlite}"
 RQLITE_PORT="${RQLITE_PORT:-4001}"
 RQLITE_USER="${RQLITE_USER:-kotsadm}"
+
+S3_ENDPOINT="${S3_ENDPOINT:-http://kotsadm-minio:9000}"
+S3_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID:-}"
+S3_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY:-}"
+S3_BUCKET_NAME="${S3_BUCKET_NAME:-kotsadm}"
 
 # ---------------------------------------------------------------------------
 # Functions
@@ -35,22 +43,27 @@ usage() {
     cat <<'USAGE'
 Usage: kots-version-trim.sh [OPTIONS]
 
-Trim KOTS version history from rqlite.
+Trim KOTS version history from rqlite and corresponding MinIO archives.
 
 Options:
   --namespace <ns>         KOTS namespace (default: "default")
   --keep-last <N>          Keep the last N versions, delete older ones
   --below-sequence <N>     Delete all versions with sequence < N
   --dry-run                Preview what would be deleted (no changes made)
+  --skip-minio             Skip MinIO archive cleanup (only trim rqlite)
   --help                   Show usage
 
 Exactly one of --keep-last or --below-sequence must be specified.
 
 Environment variables:
-  RQLITE_PASSWORD   rqlite password (required; from kotsadm-rqlite secret)
-  RQLITE_HOST       rqlite hostname  (default: kotsadm-rqlite)
-  RQLITE_PORT       rqlite port      (default: 4001)
-  RQLITE_USER       rqlite username  (default: kotsadm)
+  RQLITE_PASSWORD        rqlite password (required; from kotsadm-rqlite secret)
+  RQLITE_HOST            rqlite hostname  (default: kotsadm-rqlite)
+  RQLITE_PORT            rqlite port      (default: 4001)
+  RQLITE_USER            rqlite username  (default: kotsadm)
+  S3_ENDPOINT            MinIO endpoint   (default: http://kotsadm-minio:9000)
+  S3_ACCESS_KEY_ID       MinIO access key (from kotsadm-s3 secret, key accessKey)
+  S3_SECRET_ACCESS_KEY   MinIO secret key (from kotsadm-s3 secret, key secretKey)
+  S3_BUCKET_NAME         S3 bucket name   (default: kotsadm)
 USAGE
 }
 
@@ -62,9 +75,16 @@ check_deps() {
     if ! command -v jq &>/dev/null; then
         missing+=("jq")
     fi
+    if [[ "$SKIP_MINIO" == "false" ]] && ! command -v mc &>/dev/null; then
+        missing+=("mc")
+    fi
     if [[ ${#missing[@]} -gt 0 ]]; then
         echo "ERROR: Missing required dependencies: ${missing[*]}" >&2
         echo "Install them with your package manager (e.g., apk add ${missing[*]})" >&2
+        if [[ " ${missing[*]} " == *" mc "* ]]; then
+            echo "mc (MinIO client) is required for MinIO archive cleanup." >&2
+            echo "Use --skip-minio to skip MinIO operations if mc is not available." >&2
+        fi
         exit 1
     fi
 }
@@ -149,6 +169,138 @@ check_connectivity() {
 
     echo "Connected to rqlite at ${RQLITE_HOST}:${RQLITE_PORT}"
 }
+
+# ---------------------------------------------------------------------------
+# MinIO functions
+# ---------------------------------------------------------------------------
+
+# setup_minio configures the mc alias for the MinIO endpoint.
+# Exits 1 on failure with a recommendation to use --skip-minio.
+setup_minio() {
+    if [[ -z "$S3_ACCESS_KEY_ID" || -z "$S3_SECRET_ACCESS_KEY" ]]; then
+        echo "ERROR: S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are required for MinIO cleanup." >&2
+        echo "Set them from the kotsadm-s3 secret (keys .data.accessKey and .data.secretKey)." >&2
+        echo "Use --skip-minio to skip MinIO archive cleanup if MinIO is not needed." >&2
+        exit 1
+    fi
+
+    if ! mc alias set kots "${S3_ENDPOINT}" "${S3_ACCESS_KEY_ID}" "${S3_SECRET_ACCESS_KEY}" --api s3v4 --quiet 2>/dev/null; then
+        echo "ERROR: Failed to configure MinIO client alias." >&2
+        echo "Endpoint: ${S3_ENDPOINT}" >&2
+        echo "Check S3_ENDPOINT, S3_ACCESS_KEY_ID, and S3_SECRET_ACCESS_KEY." >&2
+        echo "Use --skip-minio to skip MinIO archive cleanup if MinIO is not needed." >&2
+        exit 1
+    fi
+
+    echo "Configured MinIO client for ${S3_ENDPOINT}"
+}
+
+# list_minio_archives lists archive sequences below the cutoff for an app_id.
+# Prints one sequence number per line to stdout.
+# Arguments: app_id cutoff
+list_minio_archives() {
+    local app_id="$1"
+    local cutoff="$2"
+    local json_output
+
+    # mc ls --json outputs one JSON object per line per object
+    json_output=$(mc ls --json "kots/${S3_BUCKET_NAME}/${app_id}/" 2>/dev/null) || {
+        # No objects or path doesn't exist -- not an error
+        return 0
+    }
+
+    if [[ -z "$json_output" ]]; then
+        return 0
+    fi
+
+    echo "$json_output" | jq -r '
+        select(.status == "success") |
+        .key |
+        select(endswith(".tar.gz")) |
+        rtrimstr(".tar.gz")
+    ' | while IFS= read -r seq_str; do
+        # Validate the sequence is numeric
+        if [[ "$seq_str" =~ ^[0-9]+$ ]] && [[ "$seq_str" -lt "$cutoff" ]]; then
+            echo "$seq_str"
+        fi
+    done
+}
+
+# show_minio_preview prints the MinIO archives that would be deleted for an app.
+# The last line of stdout is the numeric count (machine-readable).
+# Arguments: app_id slug cutoff
+show_minio_preview() {
+    local app_id="$1"
+    local slug="$2"
+    local cutoff="$3"
+    local -a sequences=()
+
+    while IFS= read -r seq; do
+        [[ -n "$seq" ]] && sequences+=("$seq")
+    done < <(list_minio_archives "$app_id" "$cutoff")
+
+    if [[ ${#sequences[@]} -eq 0 ]]; then
+        echo "  MinIO archives to delete for app ${app_id} (${slug}): none"
+        echo ""
+        # Store count for summary
+        printf '%s\n' "0"
+        return
+    fi
+
+    # Sort sequences numerically for display
+    local sorted
+    sorted=$(printf '%s\n' "${sequences[@]}" | sort -n)
+
+    echo "  MinIO archives to delete for app ${app_id} (${slug}):"
+    while IFS= read -r seq; do
+        echo "    - ${S3_BUCKET_NAME}/${app_id}/${seq}.tar.gz"
+    done <<< "$sorted"
+    echo "    Total: ${#sequences[@]} archives"
+    echo ""
+
+    # Return count via stdout (last line)
+    printf '%s\n' "${#sequences[@]}"
+}
+
+# delete_minio_archives deletes MinIO archives below the cutoff for an app.
+# Individual failures are logged as warnings but do not abort the run.
+# Arguments: app_id slug cutoff
+# Prints summary lines. Returns the counts via last two lines: deleted warnings
+delete_minio_archives() {
+    local app_id="$1"
+    local slug="$2"
+    local cutoff="$3"
+    local -a sequences=()
+    local deleted=0
+    local warnings=0
+
+    while IFS= read -r seq; do
+        [[ -n "$seq" ]] && sequences+=("$seq")
+    done < <(list_minio_archives "$app_id" "$cutoff")
+
+    if [[ ${#sequences[@]} -eq 0 ]]; then
+        echo "No MinIO archives to delete for app ${slug} (${app_id})."
+        echo "MINIO_RESULT:0:0"
+        return
+    fi
+
+    echo "Deleting ${#sequences[@]} MinIO archives for app ${slug} (${app_id})..."
+    for seq in "${sequences[@]}"; do
+        local archive_path="kots/${S3_BUCKET_NAME}/${app_id}/${seq}.tar.gz"
+        if mc rm "${archive_path}" --quiet 2>/dev/null; then
+            deleted=$((deleted + 1))
+        else
+            echo "WARNING: Failed to delete ${S3_BUCKET_NAME}/${app_id}/${seq}.tar.gz (may already be removed)" >&2
+            warnings=$((warnings + 1))
+        fi
+    done
+
+    echo "MINIO_RESULT:${deleted}:${warnings}"
+}
+
+# ---------------------------------------------------------------------------
+# rqlite functions (continued)
+# ---------------------------------------------------------------------------
 
 # discover_apps prints tab-separated lines: app_id  slug  min_seq  max_seq  total
 discover_apps() {
@@ -317,6 +469,10 @@ main() {
                 DRY_RUN=true
                 shift
                 ;;
+            --skip-minio)
+                SKIP_MINIO=true
+                shift
+                ;;
             --help)
                 usage
                 exit 0
@@ -374,6 +530,13 @@ main() {
     # Check connectivity
     check_connectivity
 
+    # Setup MinIO client (unless --skip-minio)
+    if [[ "$SKIP_MINIO" == "false" ]]; then
+        setup_minio
+    else
+        echo "MinIO cleanup: skipped (--skip-minio)"
+    fi
+
     echo ""
     echo "Namespace: ${NAMESPACE}"
     if [[ -n "$KEEP_LAST" ]]; then
@@ -382,6 +545,7 @@ main() {
         echo "Retention mode: below-sequence ${BELOW_SEQUENCE}"
     fi
     echo "Dry run: ${DRY_RUN}"
+    echo "MinIO cleanup: $(if [[ "$SKIP_MINIO" == "true" ]]; then echo "disabled"; else echo "enabled"; fi)"
     echo ""
 
     # Discover apps
@@ -429,13 +593,25 @@ main() {
         exit 0
     fi
 
-    # Show preview for all apps
+    # Show preview for all apps (rqlite)
     echo "=== Deletion preview ==="
     echo ""
 
     for i in "${!app_ids[@]}"; do
         show_preview "${app_ids[$i]}" "${app_slugs[$i]}" "${app_min_seqs[$i]}" "${app_max_seqs[$i]}" "${app_totals[$i]}" "${app_cutoffs[$i]}"
     done
+
+    # Show MinIO preview (unless --skip-minio)
+    if [[ "$SKIP_MINIO" == "false" ]]; then
+        echo "=== MinIO archive preview ==="
+        echo ""
+        for i in "${!app_ids[@]}"; do
+            local all_preview_output
+            all_preview_output=$(show_minio_preview "${app_ids[$i]}" "${app_slugs[$i]}" "${app_cutoffs[$i]}")
+            # Last line is the machine-readable count; print only the display lines
+            echo "$all_preview_output" | head -n -1
+        done
+    fi
 
     # If dry-run, stop here
     if [[ "$DRY_RUN" == "true" ]]; then
@@ -447,14 +623,46 @@ main() {
     echo "WARNING: This will permanently delete records. Proceeding in 5 seconds... Press Ctrl+C to abort."
     sleep 5
 
-    # Execute deletes
+    # Execute rqlite deletes FIRST
     echo ""
-    echo "=== Executing deletions ==="
+    echo "=== Executing rqlite deletions ==="
     echo ""
 
     for i in "${!app_ids[@]}"; do
         execute_deletes "${app_ids[$i]}" "${app_slugs[$i]}" "${app_cutoffs[$i]}"
     done
+
+    # Execute MinIO deletes SECOND (unless --skip-minio)
+    local total_minio_deleted=0
+    local total_minio_warnings=0
+    if [[ "$SKIP_MINIO" == "false" ]]; then
+        echo "=== Executing MinIO archive deletions ==="
+        echo ""
+
+        for i in "${!app_ids[@]}"; do
+            local all_output result_line
+            all_output=$(delete_minio_archives "${app_ids[$i]}" "${app_slugs[$i]}" "${app_cutoffs[$i]}" 2>&1)
+            # Print non-result lines for display
+            echo "$all_output" | grep -v "^MINIO_RESULT:" || true
+            # Extract the machine-readable result
+            result_line=$(echo "$all_output" | grep "^MINIO_RESULT:" | head -1)
+            if [[ -n "$result_line" ]]; then
+                local app_deleted app_warnings
+                app_deleted=$(echo "$result_line" | cut -d: -f2)
+                app_warnings=$(echo "$result_line" | cut -d: -f3)
+                total_minio_deleted=$((total_minio_deleted + app_deleted))
+                total_minio_warnings=$((total_minio_warnings + app_warnings))
+            fi
+        done
+
+        echo ""
+        echo "=== MinIO cleanup summary ==="
+        echo "  Archives deleted: ${total_minio_deleted}"
+        if [[ "$total_minio_warnings" -gt 0 ]]; then
+            echo "  Warnings (failed deletions): ${total_minio_warnings}"
+        fi
+        echo ""
+    fi
 
     # Show post-execution state
     show_post_state
