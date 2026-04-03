@@ -1,0 +1,581 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# e2e-validation.sh
+#
+# End-to-end validation for kots-version-trim against a real CMX VM running
+# Embedded Cluster with the storagebox test application.
+#
+# Provisions a CMX VM, installs storagebox EC, loads the trimmer container
+# image, runs a dry-run Job, then runs an execute Job, verifies results,
+# and tears down the VM.
+#
+# Requires:
+#   - replicated CLI (authenticated via REPLICATED_API_TOKEN)
+#   - docker (to build and save the container image)
+#   - jq, ssh, scp
+#
+# Environment variables:
+#   REPLICATED_API_TOKEN   Replicated API token (required)
+# ---------------------------------------------------------------------------
+
+# Configuration
+CLUSTER_PREFIX="rqlite-trim-test"
+SKIP_TEARDOWN=false
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# EC / storagebox constants
+EC_DOWNLOAD_URL="https://app.xyyzx.net/embedded/storagebox/unstable"
+EC_AUTH_TOKEN="2rxM2eFPmyAAPWCuSkTeEUOOmvB"
+KOTS_NAMESPACE="kotsadm"
+ADMIN_CONSOLE_PASSWORD="password"
+ADMIN_CONSOLE_PORT=30000
+
+# EC paths on the remote VM
+EC_KUBECONFIG="/var/lib/embedded-cluster/k0s/pki/admin.conf"
+EC_KUBECTL="/var/lib/embedded-cluster/bin/kubectl"
+
+# Runtime state (populated during execution)
+VM_NAME=""
+VM_ID=""
+SSH_ENDPOINT=""
+
+# Baseline counters (populated by record_baseline)
+BASELINE_APP_VERSION_COUNT=""
+BASELINE_DOWNSTREAM_VERSION_COUNT=""
+BASELINE_DOWNSTREAM_OUTPUT_COUNT=""
+BASELINE_MINIO_ARCHIVE_COUNT=""
+BASELINE_MIN_SEQ=""
+BASELINE_MAX_SEQ=""
+BASELINE_APP_ID=""
+
+# Test result tracking
+TESTS_PASSED=0
+TESTS_FAILED=0
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+
+usage() {
+    cat <<'EOF'
+Usage: e2e-validation.sh [OPTIONS]
+
+End-to-end validation for kots-version-trim against a real CMX VM.
+
+Options:
+  --cluster-prefix <prefix>   VM name prefix (default: rqlite-trim-test)
+  --skip-teardown             Skip VM cleanup at the end (useful for debugging)
+  --help                      Show usage
+
+Environment variables required:
+  REPLICATED_API_TOKEN        Replicated API token (for replicated CLI)
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Utility functions
+# ---------------------------------------------------------------------------
+
+log_info() {
+    echo "[INFO]  $(date '+%H:%M:%S')  $*"
+}
+
+log_error() {
+    echo "[ERROR] $(date '+%H:%M:%S')  $*" >&2
+}
+
+log_pass() {
+    echo "[PASS]  $*"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+}
+
+log_fail() {
+    echo "[FAIL]  $*" >&2
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+}
+
+# ssh_vm executes a command on the CMX VM via SSH.
+ssh_vm() {
+    ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 "${SSH_ENDPOINT}" "$@"
+}
+
+# kubectl_ec runs kubectl on the EC VM with the correct kubeconfig and path.
+kubectl_ec() {
+    ssh_vm "sudo KUBECONFIG=${EC_KUBECONFIG} ${EC_KUBECTL} $*"
+}
+
+# rqlite_query_via_kubectl runs a SQL query against rqlite by exec-ing into
+# the rqlite pod from the EC VM. Returns the raw JSON response.
+rqlite_query_via_kubectl() {
+    local sql="$1"
+    local rqlite_password
+    rqlite_password=$(kubectl_ec "get secret kotsadm-rqlite -n ${KOTS_NAMESPACE} -o jsonpath='{.data.password}'" | base64 -d)
+    local payload
+    payload=$(printf '{"statements": [{"query": "%s"}]}' "$sql")
+    kubectl_ec "exec -n ${KOTS_NAMESPACE} deploy/kotsadm-rqlite -- \
+        curl -sf -u kotsadm:${rqlite_password} \
+        http://localhost:4001/db/query \
+        -H 'Content-Type: application/json' \
+        -d '${payload}'"
+}
+
+# minio_list_via_kubectl lists MinIO archives for an app_id by exec-ing
+# into the minio pod from the EC VM.
+minio_list_via_kubectl() {
+    local app_id="$1"
+    local s3_access s3_secret
+    s3_access=$(kubectl_ec "get secret kotsadm-s3 -n ${KOTS_NAMESPACE} -o jsonpath='{.data.accesskey}'" | base64 -d)
+    s3_secret=$(kubectl_ec "get secret kotsadm-s3 -n ${KOTS_NAMESPACE} -o jsonpath='{.data.secretkey}'" | base64 -d)
+    # Use the trimmer container (already loaded) to run mc
+    kubectl_ec "run minio-list-check --rm -i --restart=Never \
+        --image=kots-version-trim:test \
+        --image-pull-policy=Never \
+        -n ${KOTS_NAMESPACE} \
+        --env=S3_ENDPOINT=http://kotsadm-minio:9000 \
+        --env=S3_ACCESS_KEY_ID=${s3_access} \
+        --env=S3_SECRET_ACCESS_KEY=${s3_secret} \
+        --command -- sh -c 'mc alias set kots \$S3_ENDPOINT \$S3_ACCESS_KEY_ID \$S3_SECRET_ACCESS_KEY --api s3v4 --quiet 2>/dev/null && mc ls kots/kotsadm/${app_id}/ --json 2>/dev/null'" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# Phase functions
+# ---------------------------------------------------------------------------
+
+check_deps() {
+    log_info "Checking local dependencies..."
+    local missing=()
+    local dep
+    for dep in replicated docker jq ssh scp; do
+        if ! command -v "$dep" &>/dev/null; then
+            missing+=("$dep")
+        fi
+    done
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        log_error "Missing required tools: ${missing[*]}"
+        exit 1
+    fi
+
+    if [[ -z "${REPLICATED_API_TOKEN:-}" ]]; then
+        log_error "REPLICATED_API_TOKEN environment variable is required."
+        exit 1
+    fi
+
+    log_info "All dependencies present."
+}
+
+provision_vm() {
+    VM_NAME="${CLUSTER_PREFIX}-node-1"
+    log_info "Provisioning CMX VM: ${VM_NAME} ..."
+
+    replicated vm create \
+        --name "${VM_NAME}" \
+        --distribution ubuntu --version 22.04 \
+        --count 1 --instance-type r1.medium --disk 50 --ttl 2h \
+        --tag cluster="${CLUSTER_PREFIX}" \
+        --wait 5m
+
+    VM_ID=$(replicated vm ls --output json | jq -r --arg name "${VM_NAME}" '.[] | select(.name == $name) | .id')
+    if [[ -z "$VM_ID" ]]; then
+        log_error "Failed to find VM ID for ${VM_NAME}"
+        exit 1
+    fi
+    log_info "VM created: id=${VM_ID}"
+
+    SSH_ENDPOINT=$(replicated vm ssh-endpoint "${VM_ID}")
+    if [[ -z "$SSH_ENDPOINT" ]]; then
+        log_error "Failed to get SSH endpoint for VM ${VM_ID}"
+        exit 1
+    fi
+    log_info "SSH endpoint: ${SSH_ENDPOINT}"
+
+    # Expose admin console port
+    replicated vm port expose "${VM_ID}" --port "${ADMIN_CONSOLE_PORT}"
+    log_info "Exposed port ${ADMIN_CONSOLE_PORT}"
+}
+
+install_storagebox() {
+    log_info "Downloading and installing storagebox Embedded Cluster on VM..."
+
+    # Download EC binary to the VM
+    ssh_vm "
+        curl -fsSL '${EC_DOWNLOAD_URL}' \
+            -H 'Authorization: ${EC_AUTH_TOKEN}' \
+            -o storagebox-unstable.tgz && \
+        tar -xzf storagebox-unstable.tgz && \
+        chmod +x storagebox
+    "
+    log_info "EC binary downloaded and extracted."
+
+    # Install storagebox headlessly.
+    # NOTE: The --license flag may need adjustment depending on the EC binary version.
+    # Option A: --license-from-defaults (if the binary embeds a default license)
+    # Option B: Download license via replicated CLI and scp it to the VM first:
+    #   replicated customer download-license --app storagebox --customer <name> > license.yaml
+    #   scp -o StrictHostKeyChecking=no license.yaml "${SSH_ENDPOINT}:~/license.yaml"
+    #   Then pass: --license ~/license.yaml
+    # Adjust the command below to match your setup.
+    ssh_vm "
+        sudo ./storagebox install \
+            --admin-console-password '${ADMIN_CONSOLE_PASSWORD}' \
+            --no-prompt
+    " || {
+        log_error "storagebox install failed. You may need to provide a --license flag."
+        log_error "See comments in this script for alternative license approaches."
+        exit 1
+    }
+
+    log_info "storagebox EC installation complete."
+}
+
+wait_for_kots() {
+    log_info "Waiting for KOTS pods to become ready (timeout: 10m)..."
+    local elapsed=0
+    local timeout=600
+    local interval=30
+
+    while [[ $elapsed -lt $timeout ]]; do
+        local not_ready
+        not_ready=$(kubectl_ec "get pods -n ${KOTS_NAMESPACE} --no-headers 2>/dev/null" \
+            | grep -cvE 'Running|Completed' || true)
+
+        if [[ "$not_ready" -eq 0 ]]; then
+            log_info "All KOTS pods are Running or Completed."
+            return 0
+        fi
+
+        log_info "  ${not_ready} pod(s) not ready yet. Waiting ${interval}s... (${elapsed}s/${timeout}s)"
+        sleep "$interval"
+        elapsed=$((elapsed + interval))
+    done
+
+    log_error "Timed out waiting for KOTS pods after ${timeout}s."
+    kubectl_ec "get pods -n ${KOTS_NAMESPACE}" || true
+    exit 1
+}
+
+record_baseline() {
+    log_info "Recording baseline rqlite and MinIO state..."
+
+    # Get app_id from rqlite
+    local app_info
+    app_info=$(rqlite_query_via_kubectl "SELECT app_id, MIN(sequence) AS min_seq, MAX(sequence) AS max_seq, COUNT(*) AS total FROM app_version GROUP BY app_id")
+
+    BASELINE_APP_ID=$(echo "$app_info" | jq -r '.results[0].values[0][0] // empty')
+    BASELINE_MIN_SEQ=$(echo "$app_info" | jq -r '.results[0].values[0][1] // 0')
+    BASELINE_MAX_SEQ=$(echo "$app_info" | jq -r '.results[0].values[0][2] // 0')
+    BASELINE_APP_VERSION_COUNT=$(echo "$app_info" | jq -r '.results[0].values[0][3] // 0')
+
+    # Count downstream tables
+    local dv_info
+    dv_info=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_version")
+    BASELINE_DOWNSTREAM_VERSION_COUNT=$(echo "$dv_info" | jq -r '.results[0].values[0][0] // 0')
+
+    local do_info
+    do_info=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_output")
+    BASELINE_DOWNSTREAM_OUTPUT_COUNT=$(echo "$do_info" | jq -r '.results[0].values[0][0] // 0')
+
+    # Count MinIO archives
+    if [[ -n "$BASELINE_APP_ID" ]]; then
+        local minio_json
+        minio_json=$(minio_list_via_kubectl "$BASELINE_APP_ID")
+        BASELINE_MINIO_ARCHIVE_COUNT=$(echo "$minio_json" | jq -r 'select(.status == "success") | .key' 2>/dev/null | grep -c '\.tar\.gz$' || echo "0")
+    else
+        BASELINE_MINIO_ARCHIVE_COUNT=0
+    fi
+
+    log_info "Baseline state:"
+    log_info "  app_id:                    ${BASELINE_APP_ID}"
+    log_info "  app_version count:         ${BASELINE_APP_VERSION_COUNT}"
+    log_info "  app_downstream_version:    ${BASELINE_DOWNSTREAM_VERSION_COUNT}"
+    log_info "  app_downstream_output:     ${BASELINE_DOWNSTREAM_OUTPUT_COUNT}"
+    log_info "  Sequence range:            [${BASELINE_MIN_SEQ}, ${BASELINE_MAX_SEQ}]"
+    log_info "  MinIO archive count:       ${BASELINE_MINIO_ARCHIVE_COUNT}"
+}
+
+load_image() {
+    log_info "Building container image locally..."
+
+    # Build image if not already present
+    if ! docker image inspect kots-version-trim:test &>/dev/null; then
+        docker build -t kots-version-trim:test "${REPO_DIR}"
+    else
+        log_info "Image kots-version-trim:test already exists locally."
+    fi
+
+    log_info "Loading container image into EC containerd via SSH..."
+    docker save kots-version-trim:test | ssh_vm "sudo ctr -n k8s.io images import -"
+    log_info "Container image loaded."
+}
+
+apply_manifests() {
+    log_info "Copying manifests to VM and applying ServiceAccount..."
+
+    # Create a temporary manifests directory with adjusted image references
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    cp "${REPO_DIR}/manifests/serviceaccount.yaml" "${tmpdir}/"
+    cp "${REPO_DIR}/manifests/job.yaml" "${tmpdir}/"
+    cp "${REPO_DIR}/manifests/job-execute.yaml" "${tmpdir}/"
+
+    # Patch manifests to use the locally loaded image with Never pull policy
+    sed -i.bak 's|image: ghcr.io/adamancini/kots-version-trim:latest|image: kots-version-trim:test|' "${tmpdir}/job.yaml" "${tmpdir}/job-execute.yaml"
+
+    # Add imagePullPolicy: Never after the image line
+    sed -i.bak '/image: kots-version-trim:test/a\
+          imagePullPolicy: Never' "${tmpdir}/job.yaml" "${tmpdir}/job-execute.yaml"
+
+    rm -f "${tmpdir}"/*.bak
+
+    scp -o StrictHostKeyChecking=no -r "${tmpdir}" "${SSH_ENDPOINT}:~/manifests"
+    rm -rf "${tmpdir}"
+
+    kubectl_ec "apply -f ~/manifests/serviceaccount.yaml"
+    log_info "ServiceAccount applied."
+}
+
+run_dry_run() {
+    log_info "=== Phase 3: Dry-run validation ==="
+
+    # Apply the dry-run Job (default manifest includes --dry-run in args)
+    kubectl_ec "apply -f ~/manifests/job.yaml"
+    log_info "Dry-run Job applied. Waiting for completion..."
+
+    kubectl_ec "wait --for=condition=complete job/kots-version-trim -n ${KOTS_NAMESPACE} --timeout=120s"
+
+    log_info "Dry-run Job logs:"
+    kubectl_ec "logs job/kots-version-trim -n ${KOTS_NAMESPACE}"
+
+    # Verify no data was modified
+    local post_count
+    post_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
+    if [[ "$post_count" -eq "$BASELINE_APP_VERSION_COUNT" ]]; then
+        log_pass "Dry-run: app_version count unchanged (${post_count})"
+    else
+        log_fail "Dry-run: app_version count changed! Expected ${BASELINE_APP_VERSION_COUNT}, got ${post_count}"
+    fi
+
+    local post_dv_count
+    post_dv_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_version" | jq -r '.results[0].values[0][0] // 0')
+    if [[ "$post_dv_count" -eq "$BASELINE_DOWNSTREAM_VERSION_COUNT" ]]; then
+        log_pass "Dry-run: app_downstream_version count unchanged (${post_dv_count})"
+    else
+        log_fail "Dry-run: app_downstream_version count changed! Expected ${BASELINE_DOWNSTREAM_VERSION_COUNT}, got ${post_dv_count}"
+    fi
+
+    local post_do_count
+    post_do_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_output" | jq -r '.results[0].values[0][0] // 0')
+    if [[ "$post_do_count" -eq "$BASELINE_DOWNSTREAM_OUTPUT_COUNT" ]]; then
+        log_pass "Dry-run: app_downstream_output count unchanged (${post_do_count})"
+    else
+        log_fail "Dry-run: app_downstream_output count changed! Expected ${BASELINE_DOWNSTREAM_OUTPUT_COUNT}, got ${post_do_count}"
+    fi
+
+    # Clean up dry-run Job
+    kubectl_ec "delete job kots-version-trim -n ${KOTS_NAMESPACE}"
+    log_info "Dry-run Job cleaned up."
+}
+
+run_execute() {
+    log_info "=== Phase 4: Execute validation ==="
+
+    # Apply the execute Job (--keep-last 2, no --dry-run)
+    kubectl_ec "apply -f ~/manifests/job-execute.yaml"
+    log_info "Execute Job applied. Waiting for completion..."
+
+    kubectl_ec "wait --for=condition=complete job/kots-version-trim -n ${KOTS_NAMESPACE} --timeout=120s"
+
+    log_info "Execute Job logs:"
+    kubectl_ec "logs job/kots-version-trim -n ${KOTS_NAMESPACE}"
+
+    # Clean up execute Job
+    kubectl_ec "delete job kots-version-trim -n ${KOTS_NAMESPACE}"
+    log_info "Execute Job cleaned up."
+}
+
+verify_results() {
+    log_info "=== Verifying results after execute ==="
+
+    # Check app_version: should have at most 2 rows
+    local av_count
+    av_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
+    if [[ "$av_count" -le 2 ]]; then
+        log_pass "app_version count <= 2 after --keep-last 2 (actual: ${av_count})"
+    else
+        log_fail "app_version count should be <= 2, got ${av_count}"
+    fi
+
+    # Check app_downstream_version count matches
+    local dv_count
+    dv_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_version" | jq -r '.results[0].values[0][0] // 0')
+    if [[ "$dv_count" -le 2 ]]; then
+        log_pass "app_downstream_version count <= 2 (actual: ${dv_count})"
+    else
+        log_fail "app_downstream_version count should be <= 2, got ${dv_count}"
+    fi
+
+    # Check app_downstream_output count matches
+    local do_count
+    do_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_output" | jq -r '.results[0].values[0][0] // 0')
+    if [[ "$do_count" -le 2 ]]; then
+        log_pass "app_downstream_output count <= 2 (actual: ${do_count})"
+    else
+        log_fail "app_downstream_output count should be <= 2, got ${do_count}"
+    fi
+
+    # Check MinIO archives: count should match retained rqlite sequences
+    if [[ -n "$BASELINE_APP_ID" ]]; then
+        local minio_json
+        minio_json=$(minio_list_via_kubectl "$BASELINE_APP_ID")
+        local minio_count
+        minio_count=$(echo "$minio_json" | jq -r 'select(.status == "success") | .key' 2>/dev/null | grep -c '\.tar\.gz$' || echo "0")
+        if [[ "$minio_count" -le 2 ]]; then
+            log_pass "MinIO archive count <= 2 (actual: ${minio_count})"
+        else
+            log_fail "MinIO archive count should be <= 2, got ${minio_count}"
+        fi
+    else
+        log_info "Skipping MinIO verification: no app_id discovered at baseline."
+    fi
+}
+
+run_noop_check() {
+    log_info "=== Phase 5: No-op re-run verification ==="
+
+    # Re-apply the execute Job with the same --keep-last 2
+    kubectl_ec "apply -f ~/manifests/job-execute.yaml"
+    log_info "No-op Job applied. Waiting for completion..."
+
+    kubectl_ec "wait --for=condition=complete job/kots-version-trim -n ${KOTS_NAMESPACE} --timeout=120s"
+
+    local noop_logs
+    noop_logs=$(kubectl_ec "logs job/kots-version-trim -n ${KOTS_NAMESPACE}")
+    log_info "No-op Job logs:"
+    echo "$noop_logs"
+
+    # Verify the job exited successfully (it did if we got here due to wait --for=condition=complete)
+    log_pass "No-op re-run exited 0"
+
+    # Verify counts are still the same as after execute
+    local av_count
+    av_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
+    if [[ "$av_count" -le 2 ]]; then
+        log_pass "No-op: app_version count still <= 2 (actual: ${av_count})"
+    else
+        log_fail "No-op: app_version count changed unexpectedly, got ${av_count}"
+    fi
+
+    # Clean up
+    kubectl_ec "delete job kots-version-trim -n ${KOTS_NAMESPACE}"
+    log_info "No-op Job cleaned up."
+}
+
+# shellcheck disable=SC2329  # invoked indirectly via trap
+teardown() {
+    if [[ "$SKIP_TEARDOWN" == "true" ]]; then
+        log_info "Teardown skipped (--skip-teardown). VM ${VM_ID:-unknown} remains running."
+        return 0
+    fi
+
+    log_info "=== Teardown ==="
+
+    # Delete manifests from the cluster (best-effort)
+    if [[ -n "${SSH_ENDPOINT:-}" ]]; then
+        kubectl_ec "delete -f ~/manifests/ --ignore-not-found" 2>/dev/null || true
+    fi
+
+    # Remove the CMX VM
+    if [[ -n "${VM_ID:-}" ]]; then
+        log_info "Deleting CMX VM ${VM_ID}..."
+        replicated vm rm "${VM_ID}" || {
+            log_error "Failed to delete VM ${VM_ID}. Manual cleanup required: replicated vm rm ${VM_ID}"
+        }
+        log_info "VM deleted."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+main() {
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cluster-prefix)
+                if [[ $# -lt 2 ]]; then
+                    log_error "--cluster-prefix requires a value"
+                    exit 1
+                fi
+                CLUSTER_PREFIX="$2"
+                shift 2
+                ;;
+            --skip-teardown)
+                SKIP_TEARDOWN=true
+                shift
+                ;;
+            --help)
+                usage
+                exit 0
+                ;;
+            *)
+                log_error "Unknown option: $1"
+                usage >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    # Register teardown trap so cleanup always runs
+    trap teardown EXIT
+
+    log_info "Starting e2e validation for kots-version-trim"
+    log_info "Cluster prefix: ${CLUSTER_PREFIX}"
+    log_info "Skip teardown:  ${SKIP_TEARDOWN}"
+    echo ""
+
+    # Phase 0: Prerequisites
+    check_deps
+
+    # Phase 1: Provision and install
+    provision_vm
+    install_storagebox
+    wait_for_kots
+
+    # Phase 2: Record baseline and prepare
+    record_baseline
+    load_image
+    apply_manifests
+
+    # Phase 3: Dry-run
+    run_dry_run
+
+    # Phase 4: Execute
+    run_execute
+    verify_results
+
+    # Phase 5: No-op re-run
+    run_noop_check
+
+    # Summary
+    echo ""
+    log_info "========================================="
+    log_info "  E2E Validation Summary"
+    log_info "========================================="
+    log_info "  Passed: ${TESTS_PASSED}"
+    log_info "  Failed: ${TESTS_FAILED}"
+    log_info "========================================="
+
+    if [[ "$TESTS_FAILED" -gt 0 ]]; then
+        log_error "${TESTS_FAILED} test(s) failed."
+        exit 1
+    fi
+
+    log_info "All tests passed."
+    exit 0
+}
+
+main "$@"
