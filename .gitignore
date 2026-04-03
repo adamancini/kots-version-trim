@@ -1,0 +1,17 @@
+# Archives
+*.tgz
+*.tar.gz
+
+# macOS
+.DS_Store
+
+# Proof (local only, not committed)
+PROOF.md
+
+# Editor
+*.swp
+*.swo
+*~
+
+# Worktrees
+.worktrees/
