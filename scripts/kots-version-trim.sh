@@ -305,7 +305,7 @@ delete_minio_archives() {
 # discover_apps prints tab-separated lines: app_id  slug  min_seq  max_seq  total
 discover_apps() {
     local response
-    response=$(rqlite_query "SELECT app_id, slug, MIN(sequence) AS min_seq, MAX(sequence) AS max_seq, COUNT(*) AS total FROM app_version GROUP BY app_id, slug")
+    response=$(rqlite_query "SELECT av.app_id, a.slug, MIN(av.sequence) AS min_seq, MAX(av.sequence) AS max_seq, COUNT(*) AS total FROM app_version av JOIN app a ON av.app_id = a.id GROUP BY av.app_id, a.slug")
 
     local row_count
     row_count=$(echo "$response" | jq -r '.results[0].values | length // 0')
@@ -413,7 +413,7 @@ show_post_state() {
     echo ""
 
     local response
-    response=$(rqlite_query "SELECT app_id, slug, MIN(sequence) AS min_seq, MAX(sequence) AS max_seq, COUNT(*) AS total FROM app_version GROUP BY app_id, slug")
+    response=$(rqlite_query "SELECT av.app_id, a.slug, MIN(av.sequence) AS min_seq, MAX(av.sequence) AS max_seq, COUNT(*) AS total FROM app_version av JOIN app a ON av.app_id = a.id GROUP BY av.app_id, a.slug")
 
     local row_count
     row_count=$(echo "$response" | jq '.results[0].values | length // 0')

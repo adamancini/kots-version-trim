@@ -376,7 +376,7 @@ seed_test_versions() {
         rqlite_execute_on_vm \
             "INSERT OR IGNORE INTO app_version (app_id, sequence, created_at, version_label, status) VALUES ('${seed_app_id}', ${seq}, strftime('%s','now'), '0.0.0-seed${seq}', 'deployed')"
         rqlite_execute_on_vm \
-            "INSERT OR IGNORE INTO app_downstream_version (app_id, cluster_id, sequence, created_at, status) VALUES ('${seed_app_id}', '${seed_cluster_id}', ${seq}, strftime('%s','now'), 'deployed')"
+            "INSERT OR IGNORE INTO app_downstream_version (app_id, cluster_id, sequence, created_at, version_label, status) VALUES ('${seed_app_id}', '${seed_cluster_id}', ${seq}, strftime('%s','now'), '0.0.0-seed${seq}', 'deployed')"
         rqlite_execute_on_vm \
             "INSERT OR IGNORE INTO app_downstream_output (app_id, cluster_id, downstream_sequence, is_error) VALUES ('${seed_app_id}', '${seed_cluster_id}', ${seq}, 0)"
         log_info "  Seeded sequence ${seq}"
@@ -427,12 +427,8 @@ record_baseline() {
 load_image() {
     log_info "Building container image locally..."
 
-    # Build image if not already present
-    if ! docker image inspect kots-version-trim:test &>/dev/null; then
-        docker build -t kots-version-trim:test "${REPO_DIR}"
-    else
-        log_info "Image kots-version-trim:test already exists locally."
-    fi
+    # Always rebuild to pick up any script changes
+    docker build -t kots-version-trim:test "${REPO_DIR}"
 
     # Push to ttl.sh (free ephemeral registry, no auth required, 1h TTL).
     # This avoids needing to pipe through SSH into containerd.
