@@ -123,37 +123,55 @@ kubectl_ec() {
     ssh_vm "sudo KUBECONFIG=${EC_KUBECONFIG} ${EC_KUBECTL} $*"
 }
 
-# rqlite_query_via_kubectl runs a SQL query against rqlite by exec-ing into
-# the rqlite pod from the EC VM. Returns the raw JSON response.
-rqlite_query_via_kubectl() {
+# rqlite_query_on_vm queries rqlite by port-forwarding to the VM's localhost
+# and running curl there. The rqlite container has no curl, so we use the VM's.
+# Uses port 14001 on the VM to avoid conflicts with in-cluster traffic.
+rqlite_query_on_vm() {
     local sql="$1"
     local rqlite_password
     rqlite_password=$(kubectl_ec "get secret kotsadm-rqlite -n ${KOTS_NAMESPACE} -o jsonpath='{.data.password}'" | base64 -d)
-    local payload
-    payload=$(printf '{"statements": [{"query": "%s"}]}' "$sql")
-    kubectl_ec "exec -n ${KOTS_NAMESPACE} sts/kotsadm-rqlite -- \
-        curl -sf -u kotsadm:${rqlite_password} \
-        http://localhost:4001/db/query \
-        -H 'Content-Type: application/json' \
-        -d '${payload}'"
+
+    # JSON-encode the SQL value (strip surrounding quotes added by json.dumps)
+    local json_sql
+    json_sql=$(printf '%s' "${sql}" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read())[1:-1])')
+
+    # Send a bash heredoc to the VM via SSH stdin.
+    # Locally-defined vars (EC_KUBECONFIG, KOTS_NAMESPACE, etc.) expand here.
+    # Remote shell vars (\$PF_PID etc.) are escaped.
+    # shellcheck disable=SC2087
+    ssh -o StrictHostKeyChecking=no "${SSH_ENDPOINT}" bash <<SSHEOF
+sudo KUBECONFIG=${EC_KUBECONFIG} ${EC_KUBECTL} port-forward \
+    -n ${KOTS_NAMESPACE} svc/kotsadm-rqlite 14001:4001 >/dev/null 2>&1 &
+PF_PID=\$!
+sleep 2
+curl -sf \
+    -u "kotsadm:${rqlite_password}" \
+    "http://localhost:14001/db/query" \
+    -H "Content-Type: application/json" \
+    -d '{"statements":[{"query":"${json_sql}"}]}'
+EXIT_CODE=\$?
+kill "\$PF_PID" 2>/dev/null || true
+exit \$EXIT_CODE
+SSHEOF
 }
 
-# minio_list_via_kubectl lists MinIO archives for an app_id by exec-ing
-# into the minio pod from the EC VM.
-minio_list_via_kubectl() {
+# minio_list_on_vm lists MinIO archives for an app_id by running mc in a
+# temporary pod (pulled from ttl.sh). Uses REMOTE_IMAGE_TAG set by load_image.
+minio_list_on_vm() {
     local app_id="$1"
     local s3_access s3_secret
     s3_access=$(kubectl_ec "get secret kotsadm-s3 -n ${KOTS_NAMESPACE} -o jsonpath='{.data.accesskey}'" | base64 -d)
     s3_secret=$(kubectl_ec "get secret kotsadm-s3 -n ${KOTS_NAMESPACE} -o jsonpath='{.data.secretkey}'" | base64 -d)
-    # Use the trimmer container (already loaded) to run mc
     kubectl_ec "run minio-list-check --rm -i --restart=Never \
-        --image=kots-version-trim:test \
-        --image-pull-policy=Never \
+        --image=${REMOTE_IMAGE_TAG} \
+        --image-pull-policy=Always \
         -n ${KOTS_NAMESPACE} \
         --env=S3_ENDPOINT=http://kotsadm-minio:9000 \
         --env=S3_ACCESS_KEY_ID=${s3_access} \
         --env=S3_SECRET_ACCESS_KEY=${s3_secret} \
-        --command -- sh -c 'mc alias set kots \$S3_ENDPOINT \$S3_ACCESS_KEY_ID \$S3_SECRET_ACCESS_KEY --api s3v4 --quiet 2>/dev/null && mc ls kots/kotsadm/${app_id}/ --json 2>/dev/null'" 2>/dev/null || true
+        --command -- sh -c \
+        'mc alias set kots \"\$S3_ENDPOINT\" \"\$S3_ACCESS_KEY_ID\" \"\$S3_SECRET_ACCESS_KEY\" --api s3v4 --quiet 2>/dev/null \
+         && mc ls kots/kotsadm/${app_id}/ --json 2>/dev/null'" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -280,7 +298,7 @@ record_baseline() {
 
     # Get app_id from rqlite
     local app_info
-    app_info=$(rqlite_query_via_kubectl "SELECT app_id, MIN(sequence) AS min_seq, MAX(sequence) AS max_seq, COUNT(*) AS total FROM app_version GROUP BY app_id")
+    app_info=$(rqlite_query_on_vm "SELECT app_id, MIN(sequence) AS min_seq, MAX(sequence) AS max_seq, COUNT(*) AS total FROM app_version GROUP BY app_id")
 
     BASELINE_APP_ID=$(echo "$app_info" | jq -r '.results[0].values[0][0] // empty')
     BASELINE_MIN_SEQ=$(echo "$app_info" | jq -r '.results[0].values[0][1] // 0')
@@ -289,17 +307,17 @@ record_baseline() {
 
     # Count downstream tables
     local dv_info
-    dv_info=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_version")
+    dv_info=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_downstream_version")
     BASELINE_DOWNSTREAM_VERSION_COUNT=$(echo "$dv_info" | jq -r '.results[0].values[0][0] // 0')
 
     local do_info
-    do_info=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_output")
+    do_info=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_downstream_output")
     BASELINE_DOWNSTREAM_OUTPUT_COUNT=$(echo "$do_info" | jq -r '.results[0].values[0][0] // 0')
 
     # Count MinIO archives
     if [[ -n "$BASELINE_APP_ID" ]]; then
         local minio_json
-        minio_json=$(minio_list_via_kubectl "$BASELINE_APP_ID")
+        minio_json=$(minio_list_on_vm "$BASELINE_APP_ID")
         BASELINE_MINIO_ARCHIVE_COUNT=$(echo "$minio_json" | jq -r 'select(.status == "success") | .key' 2>/dev/null | grep -c '\.tar\.gz$' || echo "0")
     else
         BASELINE_MINIO_ARCHIVE_COUNT=0
@@ -394,7 +412,7 @@ run_dry_run() {
 
     # Verify no data was modified
     local post_count
-    post_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
+    post_count=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
     if [[ "$post_count" -eq "$BASELINE_APP_VERSION_COUNT" ]]; then
         log_pass "Dry-run: app_version count unchanged (${post_count})"
     else
@@ -402,7 +420,7 @@ run_dry_run() {
     fi
 
     local post_dv_count
-    post_dv_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_version" | jq -r '.results[0].values[0][0] // 0')
+    post_dv_count=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_downstream_version" | jq -r '.results[0].values[0][0] // 0')
     if [[ "$post_dv_count" -eq "$BASELINE_DOWNSTREAM_VERSION_COUNT" ]]; then
         log_pass "Dry-run: app_downstream_version count unchanged (${post_dv_count})"
     else
@@ -410,7 +428,7 @@ run_dry_run() {
     fi
 
     local post_do_count
-    post_do_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_output" | jq -r '.results[0].values[0][0] // 0')
+    post_do_count=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_downstream_output" | jq -r '.results[0].values[0][0] // 0')
     if [[ "$post_do_count" -eq "$BASELINE_DOWNSTREAM_OUTPUT_COUNT" ]]; then
         log_pass "Dry-run: app_downstream_output count unchanged (${post_do_count})"
     else
@@ -444,7 +462,7 @@ verify_results() {
 
     # Check app_version: should have at most 2 rows
     local av_count
-    av_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
+    av_count=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
     if [[ "$av_count" -le 2 ]]; then
         log_pass "app_version count <= 2 after --keep-last 2 (actual: ${av_count})"
     else
@@ -453,7 +471,7 @@ verify_results() {
 
     # Check app_downstream_version count matches
     local dv_count
-    dv_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_version" | jq -r '.results[0].values[0][0] // 0')
+    dv_count=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_downstream_version" | jq -r '.results[0].values[0][0] // 0')
     if [[ "$dv_count" -le 2 ]]; then
         log_pass "app_downstream_version count <= 2 (actual: ${dv_count})"
     else
@@ -462,7 +480,7 @@ verify_results() {
 
     # Check app_downstream_output count matches
     local do_count
-    do_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_downstream_output" | jq -r '.results[0].values[0][0] // 0')
+    do_count=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_downstream_output" | jq -r '.results[0].values[0][0] // 0')
     if [[ "$do_count" -le 2 ]]; then
         log_pass "app_downstream_output count <= 2 (actual: ${do_count})"
     else
@@ -472,7 +490,7 @@ verify_results() {
     # Check MinIO archives: count should match retained rqlite sequences
     if [[ -n "$BASELINE_APP_ID" ]]; then
         local minio_json
-        minio_json=$(minio_list_via_kubectl "$BASELINE_APP_ID")
+        minio_json=$(minio_list_on_vm "$BASELINE_APP_ID")
         local minio_count
         minio_count=$(echo "$minio_json" | jq -r 'select(.status == "success") | .key' 2>/dev/null | grep -c '\.tar\.gz$' || echo "0")
         if [[ "$minio_count" -le 2 ]]; then
@@ -504,7 +522,7 @@ run_noop_check() {
 
     # Verify counts are still the same as after execute
     local av_count
-    av_count=$(rqlite_query_via_kubectl "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
+    av_count=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_version" | jq -r '.results[0].values[0][0] // 0')
     if [[ "$av_count" -le 2 ]]; then
         log_pass "No-op: app_version count still <= 2 (actual: ${av_count})"
     else
