@@ -7,21 +7,13 @@ before any data is modified.
 
 ## Quick Start
 
-**1. Check whether MinIO is present**
-
-```bash
-kubectl get secret kotsadm-s3 -n kotsadm 2>/dev/null || echo "no MinIO"
-```
-
-If the secret is absent, add `--skip-minio` to the Job args in steps 3 and 5.
-
-**2. Apply the ServiceAccount**
+**1. Apply the ServiceAccount**
 
 ```bash
 kubectl apply -f manifests/serviceaccount.yaml
 ```
 
-**3. Run the dry-run Job**
+**2. Run the dry-run Job**
 
 ```bash
 kubectl apply -f manifests/job.yaml
@@ -29,7 +21,7 @@ kubectl apply -f manifests/job.yaml
 
 `job.yaml` runs `--keep-last 10 --dry-run` by default. No data is changed.
 
-**4. Review logs**
+**3. Review logs**
 
 ```bash
 kubectl logs -f job/kots-version-trim -n kotsadm
@@ -37,7 +29,7 @@ kubectl logs -f job/kots-version-trim -n kotsadm
 
 Confirm the preview lists the correct versions for deletion.
 
-**5. Execute the trim**
+**4. Execute the trim**
 
 ```bash
 kubectl delete job kots-version-trim -n kotsadm
@@ -49,7 +41,7 @@ kubectl logs -f job/kots-version-trim -n kotsadm
 Edit the `args` in either manifest before applying if you need a different
 retention value.
 
-**6. Clean up**
+**5. Clean up**
 
 ```bash
 kubectl delete -f manifests/

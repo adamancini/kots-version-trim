@@ -530,8 +530,14 @@ main() {
     # Check connectivity
     check_connectivity
 
-    # Setup MinIO client (unless --skip-minio)
-    if [[ "$SKIP_MINIO" == "false" ]]; then
+    # Auto-detect KOTS deployed without MinIO (object storage not required).
+    # When MinIO is present kotsadm runs as a Deployment; without it, a
+    # StatefulSet. In both cases the Job pod starts (secretKeyRef optional: true)
+    # but empty credentials mean there are no archives to clean.
+    if [[ "$SKIP_MINIO" == "false" && -z "$S3_ACCESS_KEY_ID" && -z "$S3_SECRET_ACCESS_KEY" ]]; then
+        echo "MinIO cleanup: skipped (no S3 credentials -- KOTS deployed without object storage)"
+        SKIP_MINIO=true
+    elif [[ "$SKIP_MINIO" == "false" ]]; then
         setup_minio
     else
         echo "MinIO cleanup: skipped (--skip-minio)"
