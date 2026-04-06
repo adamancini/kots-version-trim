@@ -56,7 +56,18 @@ bundled kubectl:
 
 ```bash
 ssh user@host
-alias kubectl='sudo KUBECONFIG=/var/lib/embedded-cluster/k0s/pki/admin.conf \
+sudo ./embedded-cluster shell
+# you should be dropped into a `root` shell with $KUBECONFIG set appropriately
+# root@host $ kubectl get ...
+# root@host $ kubectl logs ...
+#
+```
+
+Alternatively, you could set up a shell alias to load the appropriate `$KUBECONFIG` 
+and use the full path to the `kubectl` binary:
+
+```bash
+ alias kubectl='sudo KUBECONFIG=/var/lib/embedded-cluster/k0s/pki/admin.conf \
   /var/lib/embedded-cluster/bin/kubectl'
 ```
 
