@@ -23,6 +23,7 @@ set -euo pipefail
 # Configuration
 CLUSTER_PREFIX="rqlite-trim-test"
 SKIP_TEARDOWN=false
+REUSE_VM_ID=""   # if set, skip provisioning/install and reuse this VM
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -72,6 +73,7 @@ End-to-end validation for kots-version-trim against a real CMX VM.
 Options:
   --cluster-prefix <prefix>   VM name prefix (default: rqlite-trim-test)
   --skip-teardown             Skip VM cleanup at the end (useful for debugging)
+  --reuse-vm <id>             Reuse an existing VM (skip provision/install phases)
   --help                      Show usage
 
 Environment variables required:
@@ -578,6 +580,14 @@ main() {
                 SKIP_TEARDOWN=true
                 shift
                 ;;
+            --reuse-vm)
+                if [[ $# -lt 2 ]]; then
+                    log_error "--reuse-vm requires a VM id"
+                    exit 1
+                fi
+                REUSE_VM_ID="$2"
+                shift 2
+                ;;
             --help)
                 usage
                 exit 0
@@ -601,10 +611,17 @@ main() {
     # Phase 0: Prerequisites
     check_deps
 
-    # Phase 1: Provision and install
-    provision_vm
-    install_storagebox
-    wait_for_kots
+    # Phase 1: Provision and install (skipped if --reuse-vm)
+    if [[ -n "${REUSE_VM_ID}" ]]; then
+        VM_ID="${REUSE_VM_ID}"
+        VM_NAME=$(replicated vm ls --output json | jq -r --arg id "${VM_ID}" '.[] | select(.id == $id) | .name')
+        SSH_ENDPOINT=$(replicated vm ssh-endpoint "${VM_ID}")
+        log_info "Reusing VM ${VM_ID} (${VM_NAME}), SSH: ${SSH_ENDPOINT}"
+    else
+        provision_vm
+        install_storagebox
+        wait_for_kots
+    fi
 
     # Phase 2: Record baseline and prepare
     record_baseline
