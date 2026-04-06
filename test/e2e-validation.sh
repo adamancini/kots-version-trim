@@ -47,6 +47,9 @@ VM_NAME=""
 VM_ID=""
 SSH_ENDPOINT=""
 
+# MinIO availability (detected by detect_minio, used to conditionally --skip-minio)
+MINIO_AVAILABLE=false
+
 # Baseline counters (populated by record_baseline)
 BASELINE_APP_VERSION_COUNT=""
 BASELINE_DOWNSTREAM_VERSION_COUNT=""
@@ -163,13 +166,18 @@ SSHEOF
 
 # rqlite_execute_on_vm runs a write statement (INSERT/UPDATE/DELETE) on rqlite.
 # $1: SQL string to execute
+# Uses base64 to pass the JSON payload safely through the SSH heredoc regardless
+# of single/double quotes or other shell-special characters in the SQL.
 rqlite_execute_on_vm() {
     local sql="$1"
     local rqlite_password
     rqlite_password=$(kubectl_ec "get secret kotsadm-rqlite -n ${KOTS_NAMESPACE} -o jsonpath='{.data.password}'" | base64 -d)
 
-    local json_sql
-    json_sql=$(printf '%s' "${sql}" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read())[1:-1])')
+    # Build a proper JSON array payload: ["SQL"] with full JSON encoding.
+    # Base64-encode so any SQL string literals (single/double quotes etc.) are safe
+    # to embed in the SSH heredoc.
+    local payload_b64
+    payload_b64=$(printf '%s' "${sql}" | python3 -c 'import sys,json; print(json.dumps([sys.stdin.read()]))' | base64)
 
     # shellcheck disable=SC2087
     ssh -o StrictHostKeyChecking=no "${SSH_ENDPOINT}" bash <<SSHEOF
@@ -179,11 +187,11 @@ sudo KUBECONFIG=${EC_KUBECONFIG} ${EC_KUBECTL} port-forward \
     -n ${KOTS_NAMESPACE} svc/kotsadm-rqlite 14001:4001 >/dev/null 2>&1 &
 PF_PID=\$!
 sleep 2
-curl -sf \
+printf '%s' "${payload_b64}" | base64 -d | curl -sf \
     -u "kotsadm:${rqlite_password}" \
     "http://localhost:14001/db/execute" \
     -H "Content-Type: application/json" \
-    -d '["${json_sql}"]'
+    -d @-
 EXIT_CODE=\$?
 kill "\$PF_PID" 2>/dev/null || true
 exit \$EXIT_CODE
@@ -328,6 +336,20 @@ wait_for_kots() {
     exit 1
 }
 
+detect_minio() {
+    log_info "Checking whether MinIO (kotsadm-s3) is deployed..."
+    # KOTS can run without object storage (MinIO). When not deployed, no kotsadm-s3
+    # secret exists and the trimmer must be run with --skip-minio.
+    # See: https://docs.replicated.com/enterprise/installing-stateful-component-requirements
+    if kubectl_ec "get secret kotsadm-s3 -n ${KOTS_NAMESPACE}" &>/dev/null 2>&1; then
+        MINIO_AVAILABLE=true
+        log_info "MinIO is available (kotsadm-s3 secret found)."
+    else
+        MINIO_AVAILABLE=false
+        log_info "MinIO is not deployed (kotsadm-s3 secret absent). Will use --skip-minio."
+    fi
+}
+
 seed_test_versions() {
     log_info "Seeding synthetic version rows into rqlite (sequences 1-4)..."
 
@@ -384,8 +406,8 @@ record_baseline() {
     do_info=$(rqlite_query_on_vm "SELECT COUNT(*) FROM app_downstream_output")
     BASELINE_DOWNSTREAM_OUTPUT_COUNT=$(echo "$do_info" | jq -r '.results[0].values[0][0] // 0')
 
-    # Count MinIO archives
-    if [[ -n "$BASELINE_APP_ID" ]]; then
+    # Count MinIO archives (only when MinIO is deployed)
+    if [[ "$MINIO_AVAILABLE" == "true" && -n "$BASELINE_APP_ID" ]]; then
         local minio_json
         minio_json=$(minio_list_on_vm "$BASELINE_APP_ID")
         BASELINE_MINIO_ARCHIVE_COUNT=$(echo "$minio_json" | jq -r 'select(.status == "success") | .key' 2>/dev/null | grep -c '\.tar\.gz$' || echo "0")
@@ -436,29 +458,42 @@ apply_manifests() {
     tmpdir=$(mktemp -d)
     cp "${REPO_DIR}/manifests/serviceaccount.yaml" "${tmpdir}/"
 
-    # Patch job.yaml: replace placeholder image with ttl.sh tag, pull policy Always
-    python3 - "${REPO_DIR}/manifests/job.yaml" "${tmpdir}/job.yaml" "${REMOTE_IMAGE_TAG}" <<'PYEOF'
-import sys, re
-src, dst, tag = sys.argv[1], sys.argv[2], sys.argv[3]
-content = open(src).read()
-content = re.sub(
-    r'image: ghcr\.io/adamancini/kots-version-trim:latest',
-    f'image: {tag}\n          imagePullPolicy: Always',
-    content
-)
-open(dst, 'w').write(content)
+    # Patch manifests: replace placeholder image with ttl.sh tag, pull policy Always.
+    # When MinIO is not deployed (KOTS without object storage), also inject --skip-minio
+    # so the Job doesn't try to connect to a non-existent MinIO instance.
+    local skip_minio_arg=""
+    if [[ "$MINIO_AVAILABLE" == "false" ]]; then
+        skip_minio_arg="--skip-minio"
+    fi
+
+    python3 - "${REPO_DIR}/manifests/job.yaml" "${tmpdir}/job.yaml" "${REMOTE_IMAGE_TAG}" "${skip_minio_arg}" <<'PYEOF'
+import sys, re, yaml
+src, dst, tag, skip_minio = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+with open(src) as f:
+    manifest = yaml.safe_load(f)
+# Replace image and set pull policy
+container = manifest['spec']['template']['spec']['containers'][0]
+container['image'] = tag
+container['imagePullPolicy'] = 'Always'
+# Inject --skip-minio if requested
+if skip_minio and skip_minio not in container.get('args', []):
+    container.setdefault('args', []).append(skip_minio)
+with open(dst, 'w') as f:
+    yaml.dump(manifest, f, default_flow_style=False)
 PYEOF
 
-    python3 - "${REPO_DIR}/manifests/job-execute.yaml" "${tmpdir}/job-execute.yaml" "${REMOTE_IMAGE_TAG}" <<'PYEOF'
-import sys, re
-src, dst, tag = sys.argv[1], sys.argv[2], sys.argv[3]
-content = open(src).read()
-content = re.sub(
-    r'image: ghcr\.io/adamancini/kots-version-trim:latest',
-    f'image: {tag}\n          imagePullPolicy: Always',
-    content
-)
-open(dst, 'w').write(content)
+    python3 - "${REPO_DIR}/manifests/job-execute.yaml" "${tmpdir}/job-execute.yaml" "${REMOTE_IMAGE_TAG}" "${skip_minio_arg}" <<'PYEOF'
+import sys, re, yaml
+src, dst, tag, skip_minio = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+with open(src) as f:
+    manifest = yaml.safe_load(f)
+container = manifest['spec']['template']['spec']['containers'][0]
+container['image'] = tag
+container['imagePullPolicy'] = 'Always'
+if skip_minio and skip_minio not in container.get('args', []):
+    container.setdefault('args', []).append(skip_minio)
+with open(dst, 'w') as f:
+    yaml.dump(manifest, f, default_flow_style=False)
 PYEOF
 
     scp_vm "${tmpdir}/." "/tmp/kots-trim-manifests"
@@ -557,8 +592,9 @@ verify_results() {
         log_fail "app_downstream_output count should be <= 2, got ${do_count}"
     fi
 
-    # Check MinIO archives: count should match retained rqlite sequences
-    if [[ -n "$BASELINE_APP_ID" ]]; then
+    # Check MinIO archives: count should match retained rqlite sequences.
+    # Only applicable when MinIO is deployed (KOTS with object storage).
+    if [[ "$MINIO_AVAILABLE" == "true" && -n "$BASELINE_APP_ID" ]]; then
         local minio_json
         minio_json=$(minio_list_on_vm "$BASELINE_APP_ID")
         local minio_count
@@ -569,7 +605,7 @@ verify_results() {
             log_fail "MinIO archive count should be <= 2, got ${minio_count}"
         fi
     else
-        log_info "Skipping MinIO verification: no app_id discovered at baseline."
+        log_info "Skipping MinIO verification: MinIO not deployed or no app_id at baseline."
     fi
 }
 
@@ -691,8 +727,9 @@ main() {
         wait_for_kots
     fi
 
-    # Phase 2: Build image, seed test data, record baseline, deploy manifests
+    # Phase 2: Build image, detect MinIO, seed test data, record baseline, deploy manifests
     load_image
+    detect_minio
     seed_test_versions
     record_baseline
     apply_manifests

@@ -43,10 +43,12 @@ spec:
                 secretKeyRef:
                   name: kotsadm-s3
                   key: accesskey
+                  optional: true
             - name: S3_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
                   name: kotsadm-s3
                   key: secretkey
+                  optional: true
             - name: S3_BUCKET_NAME
               value: "kotsadm"
