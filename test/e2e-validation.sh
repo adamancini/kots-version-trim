@@ -128,20 +128,24 @@ kubectl_ec() {
 # rqlite_query_on_vm queries rqlite by port-forwarding to the VM's localhost
 # and running curl there. The rqlite container has no curl, so we use the VM's.
 # Uses port 14001 on the VM to avoid conflicts with in-cluster traffic.
+# Kills any stale port-forward on 14001 before starting a new one.
 rqlite_query_on_vm() {
     local sql="$1"
     local rqlite_password
     rqlite_password=$(kubectl_ec "get secret kotsadm-rqlite -n ${KOTS_NAMESPACE} -o jsonpath='{.data.password}'" | base64 -d)
 
-    # JSON-encode the SQL value (strip surrounding quotes added by json.dumps)
+    # JSON-encode the SQL string so it can be embedded in a JSON array payload.
+    # json.dumps wraps with quotes; [1:-1] strips them, keeping only the escaped content.
     local json_sql
     json_sql=$(printf '%s' "${sql}" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read())[1:-1])')
 
     # Send a bash heredoc to the VM via SSH stdin.
-    # Locally-defined vars (EC_KUBECONFIG, KOTS_NAMESPACE, etc.) expand here.
+    # Locally-defined vars (EC_KUBECONFIG, KOTS_NAMESPACE, rqlite_password, json_sql) expand here.
     # Remote shell vars (\$PF_PID etc.) are escaped.
     # shellcheck disable=SC2087
     ssh -o StrictHostKeyChecking=no "${SSH_ENDPOINT}" bash <<SSHEOF
+pkill -f "port-forward.*14001" 2>/dev/null || true
+sleep 1
 sudo KUBECONFIG=${EC_KUBECONFIG} ${EC_KUBECTL} port-forward \
     -n ${KOTS_NAMESPACE} svc/kotsadm-rqlite 14001:4001 >/dev/null 2>&1 &
 PF_PID=\$!
@@ -150,7 +154,36 @@ curl -sf \
     -u "kotsadm:${rqlite_password}" \
     "http://localhost:14001/db/query" \
     -H "Content-Type: application/json" \
-    -d '{"statements":[{"query":"${json_sql}"}]}'
+    -d '["${json_sql}"]'
+EXIT_CODE=\$?
+kill "\$PF_PID" 2>/dev/null || true
+exit \$EXIT_CODE
+SSHEOF
+}
+
+# rqlite_execute_on_vm runs a write statement (INSERT/UPDATE/DELETE) on rqlite.
+# $1: SQL string to execute
+rqlite_execute_on_vm() {
+    local sql="$1"
+    local rqlite_password
+    rqlite_password=$(kubectl_ec "get secret kotsadm-rqlite -n ${KOTS_NAMESPACE} -o jsonpath='{.data.password}'" | base64 -d)
+
+    local json_sql
+    json_sql=$(printf '%s' "${sql}" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read())[1:-1])')
+
+    # shellcheck disable=SC2087
+    ssh -o StrictHostKeyChecking=no "${SSH_ENDPOINT}" bash <<SSHEOF
+pkill -f "port-forward.*14001" 2>/dev/null || true
+sleep 1
+sudo KUBECONFIG=${EC_KUBECONFIG} ${EC_KUBECTL} port-forward \
+    -n ${KOTS_NAMESPACE} svc/kotsadm-rqlite 14001:4001 >/dev/null 2>&1 &
+PF_PID=\$!
+sleep 2
+curl -sf \
+    -u "kotsadm:${rqlite_password}" \
+    "http://localhost:14001/db/execute" \
+    -H "Content-Type: application/json" \
+    -d '["${json_sql}"]'
 EXIT_CODE=\$?
 kill "\$PF_PID" 2>/dev/null || true
 exit \$EXIT_CODE
@@ -293,6 +326,41 @@ wait_for_kots() {
     log_error "Timed out waiting for KOTS pods after ${timeout}s."
     kubectl_ec "get pods -n ${KOTS_NAMESPACE}" || true
     exit 1
+}
+
+seed_test_versions() {
+    log_info "Seeding synthetic version rows into rqlite (sequences 1-4)..."
+
+    # Discover app_id and cluster_id from the existing installation row
+    local av_row
+    av_row=$(rqlite_query_on_vm "SELECT app_id FROM app_version LIMIT 1")
+    local seed_app_id
+    seed_app_id=$(echo "$av_row" | jq -r '.results[0].values[0][0] // empty')
+
+    local dv_row
+    dv_row=$(rqlite_query_on_vm "SELECT cluster_id FROM app_downstream_version LIMIT 1")
+    local seed_cluster_id
+    seed_cluster_id=$(echo "$dv_row" | jq -r '.results[0].values[0][0] // empty')
+
+    if [[ -z "$seed_app_id" || -z "$seed_cluster_id" ]]; then
+        log_error "Could not discover app_id or cluster_id from rqlite; cannot seed versions"
+        exit 1
+    fi
+
+    log_info "  app_id=${seed_app_id}  cluster_id=${seed_cluster_id}"
+
+    local seq
+    for seq in 1 2 3 4; do
+        rqlite_execute_on_vm \
+            "INSERT OR IGNORE INTO app_version (app_id, sequence, created_at, version_label, status) VALUES ('${seed_app_id}', ${seq}, strftime('%s','now'), '0.0.0-seed${seq}', 'deployed')"
+        rqlite_execute_on_vm \
+            "INSERT OR IGNORE INTO app_downstream_version (app_id, cluster_id, sequence, created_at, status) VALUES ('${seed_app_id}', '${seed_cluster_id}', ${seq}, strftime('%s','now'), 'deployed')"
+        rqlite_execute_on_vm \
+            "INSERT OR IGNORE INTO app_downstream_output (app_id, cluster_id, downstream_sequence, is_error) VALUES ('${seed_app_id}', '${seed_cluster_id}', ${seq}, 0)"
+        log_info "  Seeded sequence ${seq}"
+    done
+
+    log_info "Seed complete."
 }
 
 record_baseline() {
@@ -623,9 +691,10 @@ main() {
         wait_for_kots
     fi
 
-    # Phase 2: Record baseline and prepare
-    record_baseline
+    # Phase 2: Build image, seed test data, record baseline, deploy manifests
     load_image
+    seed_test_versions
+    record_baseline
     apply_manifests
 
     # Phase 3: Dry-run

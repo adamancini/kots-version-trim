@@ -94,7 +94,7 @@ check_deps() {
 rqlite_query() {
     local sql="$1"
     local payload
-    payload=$(jq -n --arg q "$sql" '{"statements": [{"query": $q}]}')
+    payload=$(jq -n --arg q "$sql" '[$q]')
 
     local response
     response=$(curl -sf -u "${RQLITE_USER}:${RQLITE_PASSWORD}" \
