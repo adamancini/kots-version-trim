@@ -32,6 +32,10 @@ EC_AUTH_TOKEN="2rxM2eFPmyAAPWCuSkTeEUOOmvB"
 KOTS_NAMESPACE="kotsadm"
 ADMIN_CONSOLE_PASSWORD="password"
 ADMIN_CONSOLE_PORT=30000
+LICENSE_FILE="${SCRIPT_DIR}/storagebox-license.yaml"
+
+# ttl.sh image tag (set during load_image, used in apply_manifests)
+REMOTE_IMAGE_TAG=""
 
 # EC paths on the remote VM
 EC_KUBECONFIG="/var/lib/embedded-cluster/k0s/pki/admin.conf"
@@ -98,8 +102,20 @@ log_fail() {
 }
 
 # ssh_vm executes a command on the CMX VM via SSH.
+# SSH_ENDPOINT is in ssh://user@host:port format.
 ssh_vm() {
     ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 "${SSH_ENDPOINT}" "$@"
+}
+
+# scp_vm copies a local path to the VM.
+# Parses the ssh:// URI since scp does not accept that format.
+scp_vm() {
+    local src="$1"
+    local remote_dst="$2"
+    local host_port="${SSH_ENDPOINT#ssh://}"   # user@host:port
+    local userhost="${host_port%:*}"           # user@host
+    local port="${host_port##*:}"              # port number
+    scp -o StrictHostKeyChecking=no -P "${port}" -r "${src}" "${userhost}:${remote_dst}"
 }
 
 # kubectl_ec runs kubectl on the EC VM with the correct kubeconfig and path.
@@ -115,7 +131,7 @@ rqlite_query_via_kubectl() {
     rqlite_password=$(kubectl_ec "get secret kotsadm-rqlite -n ${KOTS_NAMESPACE} -o jsonpath='{.data.password}'" | base64 -d)
     local payload
     payload=$(printf '{"statements": [{"query": "%s"}]}' "$sql")
-    kubectl_ec "exec -n ${KOTS_NAMESPACE} deploy/kotsadm-rqlite -- \
+    kubectl_ec "exec -n ${KOTS_NAMESPACE} sts/kotsadm-rqlite -- \
         curl -sf -u kotsadm:${rqlite_password} \
         http://localhost:4001/db/query \
         -H 'Content-Type: application/json' \
@@ -148,7 +164,7 @@ check_deps() {
     log_info "Checking local dependencies..."
     local missing=()
     local dep
-    for dep in replicated docker jq ssh scp; do
+    for dep in replicated docker jq ssh scp python3; do
         if ! command -v "$dep" &>/dev/null; then
             missing+=("$dep")
         fi
@@ -200,6 +216,15 @@ provision_vm() {
 install_storagebox() {
     log_info "Downloading and installing storagebox Embedded Cluster on VM..."
 
+    # Upload license file to VM
+    if [[ ! -f "${LICENSE_FILE}" ]]; then
+        log_error "License file not found: ${LICENSE_FILE}"
+        log_error "Download it with: replicated customer download-license --app storagebox --customer somebigbank > test/storagebox-license.yaml"
+        exit 1
+    fi
+    scp_vm "${LICENSE_FILE}" "/tmp/license.yaml"
+    log_info "License uploaded to VM."
+
     # Download EC binary to the VM
     ssh_vm "
         curl -fsSL '${EC_DOWNLOAD_URL}' \
@@ -210,21 +235,14 @@ install_storagebox() {
     "
     log_info "EC binary downloaded and extracted."
 
-    # Install storagebox headlessly.
-    # NOTE: The --license flag may need adjustment depending on the EC binary version.
-    # Option A: --license-from-defaults (if the binary embeds a default license)
-    # Option B: Download license via replicated CLI and scp it to the VM first:
-    #   replicated customer download-license --app storagebox --customer <name> > license.yaml
-    #   scp -o StrictHostKeyChecking=no license.yaml "${SSH_ENDPOINT}:~/license.yaml"
-    #   Then pass: --license ~/license.yaml
-    # Adjust the command below to match your setup.
+    # Install storagebox headlessly with the license file
     ssh_vm "
         sudo ./storagebox install \
             --admin-console-password '${ADMIN_CONSOLE_PASSWORD}' \
+            --license /tmp/license.yaml \
             --no-prompt
     " || {
-        log_error "storagebox install failed. You may need to provide a --license flag."
-        log_error "See comments in this script for alternative license approaches."
+        log_error "storagebox install failed."
         exit 1
     }
 
@@ -306,34 +324,59 @@ load_image() {
         log_info "Image kots-version-trim:test already exists locally."
     fi
 
-    log_info "Loading container image into EC containerd via SSH..."
-    docker save kots-version-trim:test | ssh_vm "sudo ctr -n k8s.io images import -"
-    log_info "Container image loaded."
+    # Push to ttl.sh (free ephemeral registry, no auth required, 1h TTL).
+    # This avoids needing to pipe through SSH into containerd.
+    local random_tag
+    random_tag="ttl.sh/kots-version-trim-${RANDOM}:1h"
+    log_info "Pushing image to ttl.sh as ${random_tag} ..."
+    docker tag kots-version-trim:test "${random_tag}"
+    docker push "${random_tag}"
+    REMOTE_IMAGE_TAG="${random_tag}"
+    log_info "Image available at ${REMOTE_IMAGE_TAG}"
 }
 
 apply_manifests() {
     log_info "Copying manifests to VM and applying ServiceAccount..."
 
-    # Create a temporary manifests directory with adjusted image references
+    if [[ -z "${REMOTE_IMAGE_TAG}" ]]; then
+        log_error "REMOTE_IMAGE_TAG is not set -- run load_image first"
+        exit 1
+    fi
+
+    # Create a temporary manifests directory with the ttl.sh image reference
     local tmpdir
     tmpdir=$(mktemp -d)
     cp "${REPO_DIR}/manifests/serviceaccount.yaml" "${tmpdir}/"
-    cp "${REPO_DIR}/manifests/job.yaml" "${tmpdir}/"
-    cp "${REPO_DIR}/manifests/job-execute.yaml" "${tmpdir}/"
 
-    # Patch manifests to use the locally loaded image with Never pull policy
-    sed -i.bak 's|image: ghcr.io/adamancini/kots-version-trim:latest|image: kots-version-trim:test|' "${tmpdir}/job.yaml" "${tmpdir}/job-execute.yaml"
+    # Patch job.yaml: replace placeholder image with ttl.sh tag, pull policy Always
+    python3 - "${REPO_DIR}/manifests/job.yaml" "${tmpdir}/job.yaml" "${REMOTE_IMAGE_TAG}" <<'PYEOF'
+import sys, re
+src, dst, tag = sys.argv[1], sys.argv[2], sys.argv[3]
+content = open(src).read()
+content = re.sub(
+    r'image: ghcr\.io/adamancini/kots-version-trim:latest',
+    f'image: {tag}\n          imagePullPolicy: Always',
+    content
+)
+open(dst, 'w').write(content)
+PYEOF
 
-    # Add imagePullPolicy: Never after the image line
-    sed -i.bak '/image: kots-version-trim:test/a\
-          imagePullPolicy: Never' "${tmpdir}/job.yaml" "${tmpdir}/job-execute.yaml"
+    python3 - "${REPO_DIR}/manifests/job-execute.yaml" "${tmpdir}/job-execute.yaml" "${REMOTE_IMAGE_TAG}" <<'PYEOF'
+import sys, re
+src, dst, tag = sys.argv[1], sys.argv[2], sys.argv[3]
+content = open(src).read()
+content = re.sub(
+    r'image: ghcr\.io/adamancini/kots-version-trim:latest',
+    f'image: {tag}\n          imagePullPolicy: Always',
+    content
+)
+open(dst, 'w').write(content)
+PYEOF
 
-    rm -f "${tmpdir}"/*.bak
-
-    scp -o StrictHostKeyChecking=no -r "${tmpdir}" "${SSH_ENDPOINT}:~/manifests"
+    scp_vm "${tmpdir}/." "/tmp/kots-trim-manifests"
     rm -rf "${tmpdir}"
 
-    kubectl_ec "apply -f ~/manifests/serviceaccount.yaml"
+    kubectl_ec "apply -f /tmp/kots-trim-manifests/serviceaccount.yaml"
     log_info "ServiceAccount applied."
 }
 
@@ -341,7 +384,7 @@ run_dry_run() {
     log_info "=== Phase 3: Dry-run validation ==="
 
     # Apply the dry-run Job (default manifest includes --dry-run in args)
-    kubectl_ec "apply -f ~/manifests/job.yaml"
+    kubectl_ec "apply -f /tmp/kots-trim-manifests/job.yaml"
     log_info "Dry-run Job applied. Waiting for completion..."
 
     kubectl_ec "wait --for=condition=complete job/kots-version-trim -n ${KOTS_NAMESPACE} --timeout=120s"
@@ -383,7 +426,7 @@ run_execute() {
     log_info "=== Phase 4: Execute validation ==="
 
     # Apply the execute Job (--keep-last 2, no --dry-run)
-    kubectl_ec "apply -f ~/manifests/job-execute.yaml"
+    kubectl_ec "apply -f /tmp/kots-trim-manifests/job-execute.yaml"
     log_info "Execute Job applied. Waiting for completion..."
 
     kubectl_ec "wait --for=condition=complete job/kots-version-trim -n ${KOTS_NAMESPACE} --timeout=120s"
@@ -446,7 +489,7 @@ run_noop_check() {
     log_info "=== Phase 5: No-op re-run verification ==="
 
     # Re-apply the execute Job with the same --keep-last 2
-    kubectl_ec "apply -f ~/manifests/job-execute.yaml"
+    kubectl_ec "apply -f /tmp/kots-trim-manifests/job-execute.yaml"
     log_info "No-op Job applied. Waiting for completion..."
 
     kubectl_ec "wait --for=condition=complete job/kots-version-trim -n ${KOTS_NAMESPACE} --timeout=120s"
@@ -484,7 +527,7 @@ teardown() {
 
     # Delete manifests from the cluster (best-effort)
     if [[ -n "${SSH_ENDPOINT:-}" ]]; then
-        kubectl_ec "delete -f ~/manifests/ --ignore-not-found" 2>/dev/null || true
+        kubectl_ec "delete -f /tmp/kots-trim-manifests/ --ignore-not-found" 2>/dev/null || true
     fi
 
     # Remove the CMX VM

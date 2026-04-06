@@ -15,3 +15,6 @@ PROOF.md
 
 # Worktrees
 .worktrees/
+
+# License files (contain customer secrets)
+test/storagebox-license.yaml
